@@ -1,0 +1,72 @@
+import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
+
+def _q4_ke(nu: float = 0.3) -> np.ndarray:
+    k = np.array([
+        0.5 - nu / 6.0, 0.125 + nu / 8.0, -0.25 - nu / 12.0, -0.125 + 3.0 * nu / 8.0,
+        -0.25 + nu / 12.0, -0.125 - nu / 8.0, nu / 6.0, 0.125 - 3.0 * nu / 8.0,
+    ], dtype=np.float64)
+    idx = np.array([
+        [0, 1, 2, 3, 4, 5, 6, 7],
+        [1, 0, 7, 6, 5, 4, 3, 2],
+        [2, 7, 0, 5, 6, 3, 4, 1],
+        [3, 6, 5, 0, 7, 2, 1, 4],
+        [4, 5, 6, 7, 0, 1, 2, 3],
+        [5, 4, 3, 2, 1, 0, 7, 6],
+        [6, 3, 4, 1, 2, 7, 0, 5],
+        [7, 2, 1, 4, 3, 6, 5, 0],
+    ], dtype=np.int64)
+    return (1.0 / (1.0 - nu * nu)) * k[idx]
+
+def solve_simp_cantilever(nelx: int = 48, nely: int = 24, volfrac: float = 0.40, penal: float = 3.0, rmin: float = 1.5, n_iter: int = 28) -> np.ndarray:
+    emin, e0 = 1e-6, 1.0
+    ke = _q4_ke(0.3)
+    ndof = 2 * (nelx + 1) * (nely + 1)
+    edof = np.zeros((nelx * nely, 8), dtype=np.int64)
+    for elx in range(nelx):
+        for ely in range(nely):
+            el = ely + elx * nely
+            n1 = (nely + 1) * elx + ely
+            n2 = (nely + 1) * (elx + 1) + ely
+            edof[el] = [2 * n1 + 2, 2 * n1 + 3, 2 * n2 + 2, 2 * n2 + 3, 2 * n2, 2 * n2 + 1, 2 * n1, 2 * n1 + 1]
+    i_k = np.kron(edof, np.ones((8, 1), dtype=np.int64)).ravel()
+    j_k = np.kron(edof, np.ones((1, 8), dtype=np.int64)).ravel()
+    f_rows, f_cols, f_vals = [], [], []
+    rad = int(np.ceil(rmin))
+    for i1 in range(nelx):
+        for j1 in range(nely):
+            e1 = i1 * nely + j1
+            for i2 in range(max(i1 - rad + 1, 0), min(i1 + rad, nelx)):
+                for j2 in range(max(j1 - rad + 1, 0), min(j1 + rad, nely)):
+                    fac = rmin - np.hypot(i1 - i2, j1 - j2)
+                    if fac > 0.0:
+                        f_rows.append(e1)
+                        f_cols.append(i2 * nely + j2)
+                        f_vals.append(fac)
+    h_mat = sp.csc_matrix((f_vals, (f_rows, f_cols)), shape=(nelx * nely, nelx * nely))
+    h_sum = np.asarray(h_mat.sum(axis=1)).ravel()
+    fixed = np.arange(0, 2 * (nely + 1), dtype=np.int64)
+    free = np.setdiff1d(np.arange(ndof, dtype=np.int64), fixed)
+    rhs = np.zeros(ndof, dtype=np.float64)
+    tip_node = (nely + 1) * nelx + (nely // 2)
+    rhs[2 * tip_node + 1] = -1.0
+    x = np.full(nelx * nely, volfrac, dtype=np.float64)
+    u = np.zeros(ndof, dtype=np.float64)
+    for _ in range(n_iter):
+        s_k = ((ke.ravel()[:, None]) * (emin + (x ** penal) * (e0 - emin))[None, :]).T.ravel()
+        k_glob = sp.csc_matrix((s_k, (i_k, j_k)), shape=(ndof, ndof))
+        u[free] = spla.spsolve(k_glob[free, :][:, free], rhs[free])
+        ce = (u[edof] @ ke * u[edof]).sum(axis=1)
+        dc = -penal * (e0 - emin) * (x ** (penal - 1.0)) * ce
+        dc = np.asarray(h_mat @ (x * dc)).ravel() / np.maximum(1e-6, x * h_sum)
+        l1, l2, move = 0.0, 1e6, 0.2
+        while (l2 - l1) / (l1 + l2 + 1e-12) > 1e-3:
+            lmid = 0.5 * (l2 + l1)
+            xnew = np.clip(x * np.sqrt(np.maximum(0.0, -dc / max(lmid, 1e-12))), np.maximum(0.0, x - move), np.minimum(1.0, x + move))
+            if xnew.mean() > volfrac:
+                l1 = lmid
+            else:
+                l2 = lmid
+        x = xnew
+    return x.reshape((nelx, nely)).T
