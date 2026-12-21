@@ -1,0 +1,13 @@
+{
+  "tagOwners": {
+    "tag:quarantine-drop": ["autogroup:admin"],
+    "tag:bench-contributor": ["autogroup:admin"]
+  },
+  "acls": [
+    {
+      "action": "accept",
+      "src": ["tag:bench-contributor"],
+      "dst": ["tag:quarantine-drop:8092"]
+    }
+  ]
+}

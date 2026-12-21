@@ -70,3 +70,25 @@ def solve_simp_cantilever(nelx: int = 48, nely: int = 24, volfrac: float = 0.40,
                 l2 = lmid
         x = xnew
     return x.reshape((nelx, nely)).T
+
+def extrude_smooth_bracket(dens: np.ndarray, scale: int = 3, sigma: float = 1.4, level: float = 0.45, max_thick: float = 9.0):
+    from scipy.ndimage import distance_transform_edt, gaussian_filter, zoom
+    import trimesh
+    hi = gaussian_filter(zoom(dens.astype(np.float64), scale, order=1), sigma=sigma)
+    solid = hi >= level
+    edt = distance_transform_edt(solid).astype(np.float64)
+    edt = edt / max(float(edt.max()), 1.0)
+    h, w = solid.shape
+    step = 2.0 / float(scale)
+    boxes = []
+    for gy in range(h):
+        for gx in range(w):
+            if solid[gy, gx]:
+                d = max(1.2, max_thick * (0.35 + 0.65 * float(edt[gy, gx])))
+                b = trimesh.creation.box(extents=(step * 1.04, step * 1.04, d))
+                b.apply_translation((gx * step, (h - gy) * step, 0.0))
+                boxes.append(b)
+    mesh = trimesh.util.concatenate(boxes)
+    mesh.merge_vertices()
+    trimesh.smoothing.filter_taubin(mesh, lamb=0.5, nu=-0.53, iterations=10)
+    return solid, mesh
