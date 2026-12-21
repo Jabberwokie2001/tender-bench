@@ -1,3 +1,4 @@
+import pathlib
 import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
@@ -179,3 +180,55 @@ def find_low_moment_splice(strain_energy: np.ndarray, margin_frac: float = 0.20)
         'col_energy': round(float(col_energy[best_col]), 4),
         'peak_col_energy': round(float(col_energy[lo:hi].max()), 4),
     }
+
+def _extrude_mask_slice(sub_solid: np.ndarray, x_offset_mm: float, scale: int = 2, max_thick: float = 9.0):
+    from scipy.ndimage import distance_transform_edt
+    import trimesh
+    edt = distance_transform_edt(sub_solid).astype(np.float64)
+    edt = edt / max(float(edt.max()), 1.0)
+    h, w = sub_solid.shape
+    step = 2.0 / float(scale)
+    boxes = []
+    for gy in range(h):
+        for gx in range(w):
+            if sub_solid[gy, gx]:
+                d = max(1.2, max_thick * (0.35 + 0.65 * float(edt[gy, gx])))
+                b = trimesh.creation.box(extents=(step * 1.04, step * 1.04, d))
+                b.apply_translation((x_offset_mm + gx * step, (h - gy) * step, 0.0))
+                boxes.append(b)
+    mesh = trimesh.util.concatenate(boxes)
+    mesh.merge_vertices()
+    trimesh.smoothing.filter_taubin(mesh, lamb=0.5, nu=-0.53, iterations=10)
+    return mesh
+
+def split_and_export_dxf(solid: np.ndarray, mesh, split_col: int, out_dir: pathlib.Path, scale: int = 2) -> dict:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    step = 2.0 / float(scale)
+    cut_px = max(1, min(solid.shape[1] - 1, int(split_col * scale)))
+    split_x = float(cut_px) * step
+    left_m = _extrude_mask_slice(solid[:, :cut_px], 0.0, scale=scale)
+    right_m = _extrude_mask_slice(solid[:, cut_px:], split_x, scale=scale)
+    left_m.export(out_dir / 'bracket_left.glb')
+    right_m.export(out_dir / 'bracket_right.glb')
+    h, w = solid.shape
+    segs = []
+    for gy in range(h):
+        for gx in range(w):
+            if not solid[gy, gx]:
+                continue
+            x0, x1 = gx * step, (gx + 1) * step
+            y0, y1 = (h - gy - 1) * step, (h - gy) * step
+            if gy == 0 or not solid[gy - 1, gx]:
+                segs.append(((x0, y1), (x1, y1)))
+            if gy == h - 1 or not solid[gy + 1, gx]:
+                segs.append(((x0, y0), (x1, y0)))
+            if gx == 0 or not solid[gy, gx - 1]:
+                segs.append(((x0, y0), (x0, y1)))
+            if gx == w - 1 or not solid[gy, gx + 1]:
+                segs.append(((x1, y0), (x1, y1)))
+    dxf = ['0', 'SECTION', '2', 'ENTITIES']
+    for (ax, ay), (bx, by) in segs:
+        dxf.extend(['0', 'LINE', '8', 'OUTER_CONTOUR', '10', f'{ax:.3f}', '20', f'{ay:.3f}', '11', f'{bx:.3f}', '21', f'{by:.3f}'])
+    dxf.extend(['0', 'ENDSEC', '0', 'EOF'])
+    (out_dir / 'bracket_contour.dxf').write_text('\n'.join(dxf) + '\n', encoding='ascii')
+    return {'split_x_mm': round(split_x, 3), 'left_tris': int(len(left_m.faces)), 'right_tris': int(len(right_m.faces)), 'dxf_lines': len(segs)}

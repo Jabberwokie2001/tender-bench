@@ -18,4 +18,9 @@ manufacturing:
   anisotropic_growth_axis: null
 control_mode:
   pattern: human_intent_with_hard_envelope_limits
+standards:
+  units: SI (mm, N, MPa, kg)
+  material_grade: 6061-T6
+  min_yield_fos: 2.0
+  general_tolerance: ISO 2768-m
 ```
