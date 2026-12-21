@@ -92,3 +92,90 @@ def extrude_smooth_bracket(dens: np.ndarray, scale: int = 3, sigma: float = 1.4,
     mesh.merge_vertices()
     trimesh.smoothing.filter_taubin(mesh, lamb=0.5, nu=-0.53, iterations=10)
     return solid, mesh
+
+def solve_simp_multiload(
+    nelx: int = 48,
+    nely: int = 24,
+    volfrac: float = 0.40,
+    penal: float = 3.0,
+    rmin: float = 1.5,
+    n_iter: int = 28,
+    loads: tuple[tuple[int, float, float], ...] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    emin, e0 = 1e-6, 1.0
+    ke = _q4_ke(0.3)
+    ndof = 2 * (nelx + 1) * (nely + 1)
+    edof = np.zeros((nelx * nely, 8), dtype=np.int64)
+    for elx in range(nelx):
+        for ely in range(nely):
+            el = ely + elx * nely
+            n1 = (nely + 1) * elx + ely
+            n2 = (nely + 1) * (elx + 1) + ely
+            edof[el] = [2 * n1 + 2, 2 * n1 + 3, 2 * n2 + 2, 2 * n2 + 3, 2 * n2, 2 * n2 + 1, 2 * n1, 2 * n1 + 1]
+    i_k = np.kron(edof, np.ones((8, 1), dtype=np.int64)).ravel()
+    j_k = np.kron(edof, np.ones((1, 8), dtype=np.int64)).ravel()
+    f_rows, f_cols, f_vals = [], [], []
+    rad = int(np.ceil(rmin))
+    for i1 in range(nelx):
+        for j1 in range(nely):
+            e1 = i1 * nely + j1
+            for i2 in range(max(i1 - rad + 1, 0), min(i1 + rad, nelx)):
+                for j2 in range(max(j1 - rad + 1, 0), min(j1 + rad, nely)):
+                    fac = rmin - np.hypot(i1 - i2, j1 - j2)
+                    if fac > 0.0:
+                        f_rows.append(e1)
+                        f_cols.append(i2 * nely + j2)
+                        f_vals.append(fac)
+    h_mat = sp.csc_matrix((f_vals, (f_rows, f_cols)), shape=(nelx * nely, nelx * nely))
+    h_sum = np.asarray(h_mat.sum(axis=1)).ravel()
+    fixed = np.arange(0, 2 * (nely + 1), dtype=np.int64)
+    free = np.setdiff1d(np.arange(ndof, dtype=np.int64), fixed)
+    tip_mid = (nely + 1) * nelx + (nely // 2)
+    tip_top = (nely + 1) * nelx
+    cases = loads if loads is not None else ((tip_mid, 0.0, -1.0), (tip_top, 0.5, -0.35))
+    rhs_list = []
+    for node_id, fx, fy in cases:
+        r = np.zeros(ndof, dtype=np.float64)
+        r[2 * node_id] = float(fx)
+        r[2 * node_id + 1] = float(fy)
+        rhs_list.append(r)
+    x = np.full(nelx * nely, volfrac, dtype=np.float64)
+    ce_total = np.zeros(nelx * nely, dtype=np.float64)
+    for _ in range(n_iter):
+        stiff = emin + (x ** penal) * (e0 - emin)
+        s_k = ((ke.ravel()[:, None]) * stiff[None, :]).T.ravel()
+        k_ff = sp.csc_matrix((s_k, (i_k, j_k)), shape=(ndof, ndof))[free, :][:, free]
+        lu = spla.splu(k_ff)
+        ce_unit = np.zeros(nelx * nely, dtype=np.float64)
+        for r in rhs_list:
+            u = np.zeros(ndof, dtype=np.float64)
+            u[free] = lu.solve(r[free])
+            ce_unit += (u[edof] @ ke * u[edof]).sum(axis=1)
+        ce_total = stiff * ce_unit
+        dc = -penal * (e0 - emin) * (x ** (penal - 1.0)) * ce_unit
+        dc = np.asarray(h_mat @ (x * dc)).ravel() / np.maximum(1e-6, x * h_sum)
+        l1, l2, move = 0.0, 1e6, 0.2
+        while (l2 - l1) / (l1 + l2 + 1e-12) > 1e-3:
+            lmid = 0.5 * (l2 + l1)
+            xnew = np.clip(x * np.sqrt(np.maximum(0.0, -dc / max(lmid, 1e-12))), np.maximum(0.0, x - move), np.minimum(1.0, x + move))
+            if xnew.mean() > volfrac:
+                l1 = lmid
+            else:
+                l2 = lmid
+        x = xnew
+    return x.reshape((nelx, nely)).T, ce_total.reshape((nelx, nely)).T
+
+def find_low_moment_splice(strain_energy: np.ndarray, margin_frac: float = 0.20) -> dict:
+    se = np.asarray(strain_energy, dtype=np.float64)
+    nelx = se.shape[1]
+    lo = max(1, int(round(nelx * margin_frac)))
+    hi = min(nelx - 1, int(round(nelx * (1.0 - margin_frac))))
+    col_energy = se.sum(axis=0)
+    window = col_energy[lo:hi]
+    best_col = int(lo + np.argmin(window))
+    return {
+        'split_col': best_col,
+        'split_frac': round(best_col / float(nelx), 4),
+        'col_energy': round(float(col_energy[best_col]), 4),
+        'peak_col_energy': round(float(col_energy[lo:hi].max()), 4),
+    }
